@@ -734,63 +734,106 @@
     return NO;
 }
 
-- (void) webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction*)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler
+// old
+// hybrid decision handler: Cordova original logic with Ionic enhancements
+// the initial/terminal blocks are lifted from upstream cordova-ios while
+// the middle section injects Ionic-specific metadata and behavior.
+- (void)webView:(WKWebView *)webView decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler
 {
-    NSURL* url = [navigationAction.request URL];
-    CDVViewController* vc = (CDVViewController*)self.viewController;
+    // --- common setup ------------------------------------------------------
+    CDVViewController *vc = (CDVViewController *)self.viewController;
 
-    /*
-     * Give plugins the chance to handle the url
-     */
-    BOOL anyPluginsResponded = NO;
-    BOOL shouldAllowRequest = NO;
+    NSURLRequest *request = navigationAction.request;
+    NSURL *url = request.URL; // used later for scheme checks
 
-    for (NSString* pluginName in vc.pluginObjects) {
-        CDVPlugin* plugin = [vc.pluginObjects objectForKey:pluginName];
-        SEL selector = NSSelectorFromString(@"shouldOverrideLoadWithRequest:navigationType:");
-        if ([plugin respondsToSelector:selector]) {
-            anyPluginsResponded = YES;
-            // https://issues.apache.org/jira/browse/CB-12497
-            int navType = (int)navigationAction.navigationType;
-            if (WKNavigationTypeOther == navigationAction.navigationType) {
-                #ifdef __CORDOVA_6_0_0
-                    navType = -1;
-                #else
-                    navType = 5;
-                #endif
-            }
-            shouldAllowRequest = (((BOOL (*)(id, SEL, id, int))objc_msgSend)(plugin, selector, navigationAction.request, navType));
-            if (!shouldAllowRequest) {
-                break;
+    // Ionic enhancement: provide navigation context info dictionary that
+    // plugins (and the IntentAndNavigationFilter) can inspect.
+    CDVWebViewNavigationType navType = (CDVWebViewNavigationType)navigationAction.navigationType;
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[@"sourceFrame"] = navigationAction.sourceFrame;
+    info[@"targetFrame"] = navigationAction.targetFrame;
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140500
+    if (@available(iOS 14.5, *)) {
+        info[@"shouldPerformDownload"] = [NSNumber numberWithBool:navigationAction.shouldPerformDownload];
+    }
+#endif
+
+    // --- Cordova plugin override loop --------------------------------------
+    // original implementation allowed each plugin to veto the navigation.
+    // we only execute this when we're still the webView's delegate; custom
+    // delegates may call into this method themselves instead of relying on
+    // pluginObjects/enumerablePlugins.
+    if (webView.navigationDelegate == self) {
+        BOOL anyPluginsResponded = NO;
+        BOOL shouldAllowRequest = NO;
+
+        for (CDVPlugin *plugin in vc.enumerablePlugins) {
+            if ([plugin respondsToSelector:@selector(shouldOverrideLoadWithRequest:navigationType:info:)] ||
+                [plugin respondsToSelector:@selector(shouldOverrideLoadWithRequest:navigationType:)]) {
+                CDVPlugin<CDVPluginNavigationHandler> *navPlugin =
+                        (CDVPlugin<CDVPluginNavigationHandler> *)plugin;
+                anyPluginsResponded = YES;
+
+                if ([navPlugin respondsToSelector:@selector(shouldOverrideLoadWithRequest:navigationType:info:)]) {
+                    shouldAllowRequest = [navPlugin shouldOverrideLoadWithRequest:request
+                                                                    navigationType:navType
+                                                                               info:info];
+                } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    shouldAllowRequest = [navPlugin shouldOverrideLoadWithRequest:request
+                                                                    navigationType:navType];
+#pragma clang diagnostic pop
+                }
+
+                if (!shouldAllowRequest) {
+                    break;
+                }
             }
         }
-    }
 
-    if (!anyPluginsResponded) {
-        /*
-         * Handle all other types of urls (tel:, sms:), and requests to load a url in the main webview.
-         */
-        shouldAllowRequest = [self defaultResourcePolicyForURL:url];
-        if (!shouldAllowRequest) {
-            [[NSNotificationCenter defaultCenter] postNotification:[NSNotification notificationWithName:CDVPluginHandleOpenURLNotification object:url]];
-        }
-    }
-
-    if (shouldAllowRequest) {
-        NSString *scheme = url.scheme;
-        if ([scheme isEqualToString:@"tel"] ||
-            [scheme isEqualToString:@"mailto"] ||
-            [scheme isEqualToString:@"facetime"] ||
-            [scheme isEqualToString:@"sms"] ||
-            [scheme isEqualToString:@"maps"]) {
-            [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
-            decisionHandler(WKNavigationActionPolicyCancel);
-        } else {
-            decisionHandler(WKNavigationActionPolicyAllow);
+        if (anyPluginsResponded) {
+            // if any plugin replied, honor their decision and bail early
+            return decisionHandler(shouldAllowRequest ? WKNavigationActionPolicyAllow
+                                                     : WKNavigationActionPolicyCancel);
         }
     } else {
-        decisionHandler(WKNavigationActionPolicyCancel);
+        // if another object has taken over as the navigation delegate, we still
+        // want to pass through IntentAndNavigationFilter (Cordova core behavior)
+        CDVPlugin<CDVPluginNavigationHandler> *intentAndNavFilter =
+            (CDVPlugin<CDVPluginNavigationHandler> *)[vc getCommandInstance:@"IntentAndNavigationFilter"];
+        if (intentAndNavFilter) {
+            BOOL shouldAllowRequest =
+                [intentAndNavFilter shouldOverrideLoadWithRequest:request
+                                                 navigationType:navType
+                                                            info:info];
+            return decisionHandler(shouldAllowRequest ? WKNavigationActionPolicyAllow
+                                                     : WKNavigationActionPolicyCancel);
+        }
     }
+
+    // --- Ionic/legacy scheme handling --------------------------------------
+    // This block originally came from the older `webkit` engine code and is
+    // kept for compatibility with apps expecting tel:, sms: etc. to open
+    // external apps while cancelling the navigation.
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"tel"] ||
+        [scheme isEqualToString:@"mailto"] ||
+        [scheme isEqualToString:@"facetime"] ||
+        [scheme isEqualToString:@"sms"] ||
+        [scheme isEqualToString:@"maps"]) {
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        return decisionHandler(WKNavigationActionPolicyCancel);
+    }
+
+    // Fall back to Cordova's default resource policy for everything else.
+    // Handle all other types of urls (tel:, sms:), and requests to load a url in the main webview.
+    BOOL shouldAllowNavigation = [self defaultResourcePolicyForURL:request.URL];
+    if (!shouldAllowNavigation) {
+        [[NSNotificationCenter defaultCenter] postNotification:[NSNotification notificationWithName:CDVPluginHandleOpenURLNotification object:request.URL userInfo:@{}]];
+    }
+    return decisionHandler(shouldAllowNavigation ? WKNavigationActionPolicyAllow
+                                                : WKNavigationActionPolicyCancel);
 }
 
 -(void)getServerBasePath:(CDVInvokedUrlCommand*)command
